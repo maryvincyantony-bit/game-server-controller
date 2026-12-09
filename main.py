@@ -66,3 +66,50 @@ async def allocate(body: AllocateRequest, authorization: str | None = Header(def
 async def servers(authorization: str | None = Header(default=None)):
     authorize(authorization)
     return {"servers": await get_workers()}
+
+
+@app.post("/test-allocation")
+async def test_allocation(authorization: str | None = Header(default=None)):
+    """Create a short-lived test session on the least-loaded healthy worker, then remove it."""
+    authorize(authorization)
+    workers = await get_workers()
+    available = [w for w in workers if w["healthy"] and w["active_sessions"] < 100]
+    if not available:
+        raise HTTPException(503, "No healthy game servers available")
+    chosen = min(available, key=lambda w: w["active_sessions"])
+    session_id = None
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.post(
+                f"{chosen['url']}/sessions",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+                json={"game_id": "allocation-health-test", "player_limit": 1},
+            )
+            response.raise_for_status()
+            session = response.json()
+            session_id = session.get("session_id")
+            if not session_id:
+                raise HTTPException(502, "Worker did not return a session_id")
+            cleanup = await client.delete(
+                f"{chosen['url']}/sessions/{session_id}",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            )
+            cleanup.raise_for_status()
+        return {
+            "status": "ok",
+            "allocation_test": "passed",
+            "allocated_server": chosen["url"],
+            "session_created": True,
+            "test_session_cleaned_up": True,
+        }
+    except httpx.HTTPError as exc:
+        if session_id:
+            try:
+                async with httpx.AsyncClient(timeout=3.0) as client:
+                    await client.delete(
+                        f"{chosen['url']}/sessions/{session_id}",
+                        headers={"Authorization": f"Bearer {TOKEN}"},
+                    )
+            except httpx.HTTPError:
+                pass
+        raise HTTPException(502, f"Allocation test failed: {type(exc).__name__}")
