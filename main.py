@@ -22,6 +22,9 @@ class AllocateRequest(BaseModel):
     game_id: str = Field(min_length=1, max_length=100)
     player_limit: int = Field(default=20, ge=1, le=100)
 
+class PlayerRequest(BaseModel):
+    player_id: str = Field(min_length=1, max_length=100)
+
 async def get_workers():
     workers = []
     async with httpx.AsyncClient(timeout=3.0) as client:
@@ -113,3 +116,82 @@ async def test_allocation(authorization: str | None = Header(default=None)):
             except httpx.HTTPError:
                 pass
         raise HTTPException(502, f"Allocation test failed: {type(exc).__name__}")
+
+
+# Prototype registry: this is in-memory and resets when the controller restarts.
+session_registry: dict[str, dict] = {}
+
+@app.post("/sessions")
+async def create_managed_session(body: AllocateRequest, authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    workers = await get_workers()
+    available = [w for w in workers if w["healthy"] and w["active_sessions"] < 100]
+    if not available:
+        raise HTTPException(503, "No healthy game servers available")
+    chosen = min(available, key=lambda w: w["active_sessions"])
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        response = await client.post(
+            f"{chosen['url']}/sessions",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=body.model_dump(),
+        )
+    if response.status_code >= 400:
+        raise HTTPException(response.status_code, response.text[:300])
+    session = response.json()
+    session_id = session.get("session_id")
+    if not session_id:
+        raise HTTPException(502, "Worker did not return a session ID")
+    session_registry[session_id] = {
+        "session_id": session_id,
+        "game_id": body.game_id,
+        "player_limit": body.player_limit,
+        "server_url": chosen["url"],
+    }
+    return {"status": "created", **session_registry[session_id]}
+
+@app.get("/sessions")
+async def list_managed_sessions(authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    return {"sessions": list(session_registry.values()), "count": len(session_registry)}
+
+async def forward_session_action(session_id: str, action: str, player_id: str):
+    session = session_registry.get(session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found in controller registry")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        response = await client.post(
+            f"{session['server_url']}/sessions/{session_id}/{action}",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={"player_id": player_id},
+        )
+    if response.status_code >= 400:
+        raise HTTPException(response.status_code, response.text[:300])
+    return response.json()
+
+@app.post("/sessions/{session_id}/join")
+async def join_managed_session(session_id: str, body: PlayerRequest, authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    result = await forward_session_action(session_id, "join", body.player_id)
+    return {"session_id": session_id, **result}
+
+@app.post("/sessions/{session_id}/leave")
+async def leave_managed_session(session_id: str, body: PlayerRequest, authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    result = await forward_session_action(session_id, "leave", body.player_id)
+    return {"session_id": session_id, **result}
+
+@app.delete("/sessions/{session_id}")
+async def delete_managed_session(session_id: str, authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    session = session_registry.get(session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found in controller registry")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        response = await client.delete(
+            f"{session['server_url']}/sessions/{session_id}",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    if response.status_code >= 400:
+        raise HTTPException(response.status_code, response.text[:300])
+    session_registry.pop(session_id, None)
+    return {"deleted": True, "session_id": session_id}
