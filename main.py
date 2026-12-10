@@ -195,3 +195,215 @@ async def delete_managed_session(session_id: str, authorization: str | None = He
         raise HTTPException(response.status_code, response.text[:300])
     session_registry.pop(session_id, None)
     return {"deleted": True, "session_id": session_id}
+
+
+# Google Drive account connection and encrypted token storage.
+# Drive files themselves are not copied or duplicated by this module.
+import json
+import secrets
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
+
+import psycopg
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi.responses import RedirectResponse
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import Flow
+from googleapiclient.discovery import build
+
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+GOOGLE_REDIRECT_URI = os.getenv(
+    "GOOGLE_REDIRECT_URI",
+    "https://game-server-controller.onrender.com/google/oauth/callback",
+)
+TOKEN_ENCRYPTION_KEY = os.getenv("TOKEN_ENCRYPTION_KEY", "")
+GOOGLE_SCOPES = [
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/drive.metadata.readonly",
+]
+
+def db_connect():
+    if not DATABASE_URL:
+        raise HTTPException(503, "DATABASE_URL is not configured")
+    return psycopg.connect(DATABASE_URL, connect_timeout=10)
+
+def token_cipher():
+    if not TOKEN_ENCRYPTION_KEY:
+        raise HTTPException(503, "TOKEN_ENCRYPTION_KEY is not configured")
+    try:
+        return Fernet(TOKEN_ENCRYPTION_KEY.encode("utf-8"))
+    except (ValueError, TypeError):
+        raise HTTPException(503, "TOKEN_ENCRYPTION_KEY is invalid; generate a Fernet key")
+
+def ensure_drive_tables():
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS google_drive_accounts (
+                    slot SMALLINT PRIMARY KEY CHECK (slot BETWEEN 1 AND 3),
+                    email TEXT NOT NULL,
+                    encrypted_credentials TEXT NOT NULL,
+                    connected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS google_oauth_states (
+                    state TEXT PRIMARY KEY,
+                    slot SMALLINT NOT NULL CHECK (slot BETWEEN 1 AND 3),
+                    expires_at TIMESTAMPTZ NOT NULL
+                )
+            """)
+            cur.execute("DELETE FROM google_oauth_states WHERE expires_at < NOW()")
+        conn.commit()
+
+@app.on_event("startup")
+def initialize_drive_storage():
+    # Keep the game-server API usable while storage setup is incomplete.
+    if DATABASE_URL:
+        ensure_drive_tables()
+
+def google_flow(state=None):
+    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET or not GOOGLE_REDIRECT_URI:
+        raise HTTPException(503, "Google OAuth environment variables are incomplete")
+    client_config = {
+        "web": {
+            "client_id": GOOGLE_CLIENT_ID,
+            "client_secret": GOOGLE_CLIENT_SECRET,
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "redirect_uris": [GOOGLE_REDIRECT_URI],
+        }
+    }
+    flow = Flow.from_client_config(
+        client_config,
+        scopes=GOOGLE_SCOPES,
+        state=state,
+        redirect_uri=GOOGLE_REDIRECT_URI,
+    )
+    return flow
+
+@app.post("/google/connect/{slot}")
+def begin_google_connection(slot: int, authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    if slot not in (1, 2, 3):
+        raise HTTPException(400, "Drive slot must be 1, 2, or 3")
+    ensure_drive_tables()
+    state = secrets.token_urlsafe(32)
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO google_oauth_states(state, slot, expires_at) VALUES (%s, %s, %s)",
+                (state, slot, datetime.now(timezone.utc) + timedelta(minutes=10)),
+            )
+        conn.commit()
+    flow = google_flow(state=state)
+    auth_url, _ = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+        prompt="consent",
+    )
+    return {"slot": slot, "authorization_url": auth_url, "expires_in_minutes": 10}
+
+@app.get("/google/oauth/callback")
+def google_oauth_callback(state: str, code: str, error: str | None = None):
+    if error:
+        raise HTTPException(400, f"Google authorization was not completed: {error}")
+    ensure_drive_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT slot FROM google_oauth_states WHERE state = %s AND expires_at > NOW()",
+                (state,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(400, "OAuth state is invalid or expired; start the connection again")
+            slot = row[0]
+            cur.execute("DELETE FROM google_oauth_states WHERE state = %s", (state,))
+        conn.commit()
+
+    flow = google_flow(state=state)
+    try:
+        flow.fetch_token(code=code)
+        credentials = flow.credentials
+        drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
+        about = drive.about().get(fields="user(emailAddress),storageQuota").execute()
+        email = (about.get("user") or {}).get("emailAddress")
+        if not email:
+            raise HTTPException(502, "Google did not return the account email")
+        encrypted = token_cipher().encrypt(credentials.to_json().encode("utf-8")).decode("utf-8")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Google account connection failed: {type(exc).__name__}")
+
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO google_drive_accounts(slot, email, encrypted_credentials)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (slot) DO UPDATE SET
+                    email = EXCLUDED.email,
+                    encrypted_credentials = EXCLUDED.encrypted_credentials,
+                    updated_at = NOW()
+            """, (slot, email, encrypted))
+        conn.commit()
+    return {
+        "status": "connected",
+        "slot": slot,
+        "account": email,
+        "message": "Google Drive account connected. You may close this page.",
+    }
+
+@app.get("/google/accounts")
+def google_accounts(authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    ensure_drive_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT slot, email, connected_at FROM google_drive_accounts ORDER BY slot"
+            )
+            rows = cur.fetchall()
+    connected = [
+        {"slot": row[0], "email": row[1], "connected_at": row[2].isoformat()}
+        for row in rows
+    ]
+    connected_slots = {item["slot"] for item in connected}
+    return {
+        "accounts": connected,
+        "connected_count": len(connected),
+        "remaining_slots": [slot for slot in (1, 2, 3) if slot not in connected_slots],
+    }
+
+def get_google_credentials(slot: int):
+    ensure_drive_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT encrypted_credentials FROM google_drive_accounts WHERE slot = %s",
+                (slot,),
+            )
+            row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, f"Google Drive slot {slot} is not connected")
+    try:
+        raw = token_cipher().decrypt(row[0].encode("utf-8")).decode("utf-8")
+        credentials = Credentials.from_authorized_user_info(json.loads(raw), GOOGLE_SCOPES)
+        if credentials.expired and credentials.refresh_token:
+            credentials.refresh(GoogleAuthRequest())
+            encrypted = token_cipher().encrypt(credentials.to_json().encode("utf-8")).decode("utf-8")
+            with db_connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE google_drive_accounts SET encrypted_credentials = %s, updated_at = NOW() WHERE slot = %s",
+                        (encrypted, slot),
+                    )
+                conn.commit()
+        return credentials
+    except (InvalidToken, ValueError, TypeError):
+        raise HTTPException(500, "Stored Google credentials could not be decrypted; reconnect this Drive")
