@@ -257,6 +257,7 @@ def ensure_drive_tables():
                     expires_at TIMESTAMPTZ NOT NULL
                 )
             """)
+            cur.execute("ALTER TABLE google_oauth_states ADD COLUMN IF NOT EXISTS code_verifier TEXT")
             cur.execute("DELETE FROM google_oauth_states WHERE expires_at < NOW()")
         conn.commit()
 
@@ -266,7 +267,7 @@ def initialize_drive_storage():
     if DATABASE_URL:
         ensure_drive_tables()
 
-def google_flow(state=None):
+def google_flow(state=None, code_verifier=None):
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET or not GOOGLE_REDIRECT_URI:
         raise HTTPException(503, "Google OAuth environment variables are incomplete")
     client_config = {
@@ -283,6 +284,7 @@ def google_flow(state=None):
         scopes=GOOGLE_SCOPES,
         state=state,
         redirect_uri=GOOGLE_REDIRECT_URI,
+        code_verifier=code_verifier,
     )
     return flow
 
@@ -293,14 +295,15 @@ def begin_google_connection(slot: int, authorization: str | None = Header(defaul
         raise HTTPException(400, "Drive slot must be 1, 2, or 3")
     ensure_drive_tables()
     state = secrets.token_urlsafe(32)
+    code_verifier = secrets.token_urlsafe(64)
     with db_connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO google_oauth_states(state, slot, expires_at) VALUES (%s, %s, %s)",
-                (state, slot, datetime.now(timezone.utc) + timedelta(minutes=10)),
+                "INSERT INTO google_oauth_states(state, slot, expires_at, code_verifier) VALUES (%s, %s, %s, %s)",
+                (state, slot, datetime.now(timezone.utc) + timedelta(minutes=10), code_verifier),
             )
         conn.commit()
-    flow = google_flow(state=state)
+    flow = google_flow(state=state, code_verifier=code_verifier)
     auth_url, _ = flow.authorization_url(
         access_type="offline",
         include_granted_scopes="true",
@@ -316,17 +319,19 @@ def google_oauth_callback(state: str, code: str, error: str | None = None):
     with db_connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT slot FROM google_oauth_states WHERE state = %s AND expires_at > NOW()",
+                "SELECT slot, code_verifier FROM google_oauth_states WHERE state = %s AND expires_at > NOW()",
                 (state,),
             )
             row = cur.fetchone()
             if not row:
                 raise HTTPException(400, "OAuth state is invalid or expired; start the connection again")
-            slot = row[0]
+            slot, code_verifier = row
             cur.execute("DELETE FROM google_oauth_states WHERE state = %s", (state,))
         conn.commit()
 
-    flow = google_flow(state=state)
+    if not code_verifier:
+        raise HTTPException(400, "OAuth verification data is missing; start the Google connection again")
+    flow = google_flow(state=state, code_verifier=code_verifier)
     try:
         flow.fetch_token(code=code)
         credentials = flow.credentials
