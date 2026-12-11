@@ -647,6 +647,55 @@ async def test_recovery_simulation(
     }
 
 
+@app.post("/test-mark-interrupted/{session_id}")
+async def test_mark_interrupted_session(
+    session_id: str,
+    authorization: str | None = Header(default=None),
+):
+    """
+    Test-only interruption simulation. Restricted to the named persistence-test
+    session; removes only that test session from its worker, then marks its
+    durable controller record interrupted. Does not restart a worker.
+    """
+    authorize(authorization)
+    session = session_registry.get(session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    if session.get("game_id") != "controller-restart-persistence-test":
+        raise HTTPException(403, "This test route only accepts the dedicated persistence test session")
+    if session.get("status") != "active":
+        raise HTTPException(409, "Test session is not active")
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        deleted = await client.delete(
+            f'{session["server_url"]}/sessions/{session_id}',
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+    if deleted.status_code not in (200, 204, 404):
+        raise HTTPException(deleted.status_code, "Could not remove the dedicated test session from its worker")
+
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE game_sessions
+                SET status = 'interrupted', interrupted_at = NOW(), updated_at = NOW()
+                WHERE session_id = %s AND status = 'active'
+                RETURNING session_id
+            """, (session_id,))
+            updated = cur.fetchone()
+        conn.commit()
+    if not updated:
+        raise HTTPException(409, "Database session was not active; interruption was not recorded")
+    session["status"] = "interrupted"
+    return {
+        "status": "interrupted",
+        "session_id": session_id,
+        "worker_session_removed": True,
+        "worker_restarted": False,
+        "test_only": True,
+    }
+
+
 @app.post("/sessions/{session_id}/recover")
 async def recover_interrupted_session(
     session_id: str,
