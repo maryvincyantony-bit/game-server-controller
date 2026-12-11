@@ -577,6 +577,109 @@ async def reconnect_session_player(
     return {"reconnected": True, "session_id": session_id, **result}
 
 
+
+@app.post("/sessions/{session_id}/recover")
+async def recover_interrupted_session(
+    session_id: str,
+    authorization: str | None = Header(default=None),
+):
+    authorize(authorization)
+    old = session_registry.get(session_id)
+    if old is None:
+        raise HTTPException(404, "Session not found")
+    if old.get("status") != "interrupted":
+        raise HTTPException(409, "Only interrupted sessions can be recovered")
+    checkpoint = load_game_checkpoint(session_id)
+    if not checkpoint:
+        raise HTTPException(409, "No saved checkpoint exists for this session")
+
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT player_id, reconnect_token_hash
+                FROM game_session_players WHERE session_id = %s
+                ORDER BY player_id
+            """, (session_id,))
+            saved_players = cur.fetchall()
+
+    workers = await get_workers()
+    available = [
+        w for w in workers
+        if w.get("healthy") and not w.get("restarting", False)
+        and w.get("active_sessions", 10**9) < 100
+        and w["url"] != old["server_url"]
+    ]
+    if not available:
+        raise HTTPException(503, "No healthy replacement worker is available")
+    chosen = min(available, key=lambda w: w["active_sessions"])
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        created = await client.post(
+            f'{chosen["url"]}/sessions',
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={"game_id": old["game_id"], "player_limit": old["player_limit"]},
+        )
+        if created.status_code >= 400:
+            raise HTTPException(created.status_code, created.text[:300])
+        new_id = created.json().get("session_id")
+        if not new_id:
+            raise HTTPException(502, "Replacement worker did not return a session ID")
+
+        restored = await client.post(
+            f'{chosen["url"]}/sessions/{new_id}/state',
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={"data": checkpoint["data"]},
+        )
+        if restored.status_code >= 400:
+            await client.delete(f'{chosen["url"]}/sessions/{new_id}',
+                headers={"Authorization": f"Bearer {TOKEN}"})
+            raise HTTPException(restored.status_code, "Checkpoint restore failed: " + restored.text[:200])
+
+        joined_players = []
+        for player_id, token_hash in saved_players:
+            joined = await client.post(
+                f'{chosen["url"]}/sessions/{new_id}/join',
+                headers={"Authorization": f"Bearer {TOKEN}"},
+                json={"player_id": player_id},
+            )
+            if joined.status_code >= 400:
+                await client.delete(f'{chosen["url"]}/sessions/{new_id}',
+                    headers={"Authorization": f"Bearer {TOKEN}"})
+                raise HTTPException(joined.status_code, "Player restoration failed: " + joined.text[:200])
+            joined_players.append((player_id, token_hash))
+
+    record = {
+        "session_id": new_id,
+        "game_id": old["game_id"],
+        "player_limit": old["player_limit"],
+        "server_url": chosen["url"],
+        "status": "active",
+    }
+    save_session_record(record)
+    save_game_checkpoint(new_id, checkpoint["data"])
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            for player_id, token_hash in joined_players:
+                cur.execute("""
+                    INSERT INTO game_session_players
+                        (session_id, player_id, reconnect_token_hash, connected, updated_at)
+                    VALUES (%s, %s, %s, FALSE, NOW())
+                    ON CONFLICT (session_id, player_id) DO UPDATE SET
+                        reconnect_token_hash = EXCLUDED.reconnect_token_hash,
+                        connected = FALSE, updated_at = NOW()
+                """, (new_id, player_id, token_hash))
+        conn.commit()
+    session_registry[new_id] = record
+    return {
+        "recovered": True,
+        "old_session_id": session_id,
+        "new_session": record,
+        "players_restored": len(joined_players),
+        "checkpoint_restored": True,
+        "player_reconnect_required": True,
+        "note": "Game state and player membership were copied to a replacement worker. Clients must reconnect using their saved credentials.",
+    }
+
 @app.delete("/sessions/{session_id}")
 async def delete_managed_session(session_id: str, authorization: str | None = Header(default=None)):
     authorize(authorization)
