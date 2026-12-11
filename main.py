@@ -146,6 +146,8 @@ async def overload_monitor():
                                 state["restart_started_at"] = now
                                 state["recovery_checks"] = 0
                                 state["last_error"] = None
+                                # A worker restart interrupts its live sessions.
+                                mark_worker_sessions_interrupted(SERVER_URLS[index])
                             else:
                                 state["last_error"] = f"Render restart returned HTTP {restart.status_code}"
                         except httpx.HTTPError as exc:
@@ -443,13 +445,16 @@ async def create_managed_session(body: AllocateRequest, authorization: str | Non
     session_id = session.get("session_id")
     if not session_id:
         raise HTTPException(502, "Worker did not return a session ID")
-    session_registry[session_id] = {
+    session_record = {
         "session_id": session_id,
         "game_id": body.game_id,
         "player_limit": body.player_limit,
         "server_url": chosen["url"],
+        "status": "active",
     }
-    return {"status": "created", **session_registry[session_id]}
+    save_session_record(session_record)
+    session_registry[session_id] = session_record
+    return {"status": "created", **session_record}
 
 @app.get("/sessions")
 async def list_managed_sessions(authorization: str | None = Header(default=None)):
@@ -496,6 +501,7 @@ async def delete_managed_session(session_id: str, authorization: str | None = He
     if response.status_code >= 400:
         raise HTTPException(response.status_code, response.text[:300])
     session_registry.pop(session_id, None)
+    close_session_record(session_id)
     return {"deleted": True, "session_id": session_id}
 
 
@@ -540,6 +546,99 @@ def token_cipher():
     except (ValueError, TypeError):
         raise HTTPException(503, "TOKEN_ENCRYPTION_KEY is invalid; generate a Fernet key")
 
+def ensure_session_tables():
+    """Create durable session metadata without changing existing Drive records."""
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS game_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    game_id TEXT NOT NULL,
+                    player_limit INTEGER NOT NULL CHECK (player_limit BETWEEN 1 AND 100),
+                    server_url TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'interrupted', 'closed')),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    interrupted_at TIMESTAMPTZ
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS game_sessions_status_idx ON game_sessions(status)")
+        conn.commit()
+
+
+def save_session_record(session: dict):
+    ensure_session_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO game_sessions
+                    (session_id, game_id, player_limit, server_url, status, updated_at)
+                VALUES (%s, %s, %s, %s, 'active', NOW())
+                ON CONFLICT (session_id) DO UPDATE SET
+                    game_id = EXCLUDED.game_id,
+                    player_limit = EXCLUDED.player_limit,
+                    server_url = EXCLUDED.server_url,
+                    status = 'active',
+                    updated_at = NOW(),
+                    interrupted_at = NULL
+            """, (session["session_id"], session["game_id"], session["player_limit"], session["server_url"]))
+        conn.commit()
+
+
+def close_session_record(session_id: str):
+    ensure_session_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE game_sessions
+                SET status = 'closed', updated_at = NOW()
+                WHERE session_id = %s
+            """, (session_id,))
+        conn.commit()
+
+
+def mark_worker_sessions_interrupted(server_url: str):
+    # Keep the metadata for reconnect/recovery; do not claim live game state survived.
+    if not DATABASE_URL:
+        return
+    ensure_session_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE game_sessions
+                SET status = 'interrupted', interrupted_at = NOW(), updated_at = NOW()
+                WHERE server_url = %s AND status = 'active'
+            """, (server_url,))
+        conn.commit()
+    for session in session_registry.values():
+        if session.get("server_url") == server_url and session.get("status") == "active":
+            session["status"] = "interrupted"
+
+
+def load_session_records():
+    ensure_session_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT session_id, game_id, player_limit, server_url, status
+                FROM game_sessions
+                WHERE status IN ('active', 'interrupted')
+                ORDER BY created_at
+            """)
+            rows = cur.fetchall()
+    return {
+        row[0]: {
+            "session_id": row[0],
+            "game_id": row[1],
+            "player_limit": row[2],
+            "server_url": row[3],
+            "status": row[4],
+        }
+        for row in rows
+    }
+
+
 def ensure_drive_tables():
     with db_connect() as conn:
         with conn.cursor() as cur:
@@ -568,6 +667,8 @@ def initialize_drive_storage():
     # Keep the game-server API usable while storage setup is incomplete.
     if DATABASE_URL:
         ensure_drive_tables()
+        ensure_session_tables()
+        session_registry.update(load_session_records())
 
 def google_flow(state=None, code_verifier=None):
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET or not GOOGLE_REDIRECT_URI:
