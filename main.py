@@ -1704,12 +1704,25 @@ async def load_world_and_create_session(
         )
         if created.status_code >= 400:
             raise HTTPException(created.status_code, created.text[:300])
+    worker_session = created.json()
+    session_id = worker_session.get("session_id")
+    if not session_id:
+        raise HTTPException(502, "Worker did not return a session ID")
+    session_record = {
+        "session_id": session_id,
+        "game_id": f"world-{world_id}",
+        "player_limit": body.player_limit,
+        "server_url": worker_url,
+        "status": "active",
+    }
+    save_session_record(session_record)
+    session_registry[session_id] = session_record
     return {
         "world_loaded": True,
         "world_id": world_id,
         "world_name": world[0],
         "worker_url": worker_url,
         "world_cache": loaded.json(),
-        "session": created.json(),
-        "join_endpoint": f"/sessions/{created.json().get('session_id')}/join",
+        "session": session_record,
+        "join_endpoint": f"/sessions/{session_id}/join",
     }
