@@ -578,6 +578,75 @@ async def reconnect_session_player(
 
 
 
+@app.post("/test-recovery-simulation")
+async def test_recovery_simulation(
+    authorization: str | None = Header(default=None),
+):
+    """
+    Dry-run the recovery workflow with synthetic checkpoint/player data.
+    Reads worker health only. Does not create sessions, write to PostgreSQL,
+    call worker session endpoints, or request a Render restart.
+    """
+    authorize(authorization)
+
+    # Synthetic interrupted session and checkpoint; never stored.
+    simulated_old_session = {
+        "session_id": "simulation-old-session",
+        "game_id": "recovery-simulation",
+        "player_limit": 2,
+        "status": "interrupted",
+        "server_url": SERVER_URLS[0] if SERVER_URLS else None,
+    }
+    simulated_checkpoint = {
+        "level": 3,
+        "score": 120,
+        "position": {"x": 10, "y": 20},
+    }
+    simulated_players = [
+        {"player_id": "simulation-player-1", "has_reconnect_credential": True},
+        {"player_id": "simulation-player-2", "has_reconnect_credential": True},
+    ]
+
+    checkpoint_bytes = len(json.dumps(simulated_checkpoint, separators=(",", ":")).encode("utf-8"))
+    checkpoint_valid = checkpoint_bytes <= 65536
+    workers = await get_workers()
+    eligible = [
+        worker for worker in workers
+        if worker.get("healthy")
+        and not worker.get("restarting", False)
+        and worker.get("url") != simulated_old_session["server_url"]
+        and worker.get("active_sessions", 10**9) < 100
+    ]
+    replacement = (
+        min(eligible, key=lambda worker: worker.get("active_sessions", 10**9))
+        if eligible else None
+    )
+
+    steps = [
+        {"step": "interrupted_session_detected", "passed": simulated_old_session["status"] == "interrupted"},
+        {"step": "checkpoint_validated", "passed": checkpoint_valid},
+        {"step": "healthy_replacement_worker_selected", "passed": replacement is not None},
+        {"step": "checkpoint_restore_payload_prepared", "passed": checkpoint_valid and replacement is not None},
+        {"step": "player_reconnect_records_prepared", "passed": len(simulated_players) == 2 and all(p["has_reconnect_credential"] for p in simulated_players)},
+    ]
+    passed = all(item["passed"] for item in steps)
+    return {
+        "status": "passed" if passed else "blocked",
+        "simulation_only": True,
+        "steps": steps,
+        "simulated_checkpoint": simulated_checkpoint,
+        "checkpoint_size_bytes": checkpoint_bytes,
+        "simulated_players": simulated_players,
+        "replacement_worker_candidate": replacement.get("url") if replacement else None,
+        "sessions_created": False,
+        "database_changed": False,
+        "worker_session_endpoints_called": False,
+        "render_restart_requested": False,
+        "live_worker_state_changed": False,
+        "message": "Dry-run only. This validates recovery preparation, not an actual worker restore or player reconnect.",
+    }
+
+
 @app.post("/sessions/{session_id}/recover")
 async def recover_interrupted_session(
     session_id: str,
