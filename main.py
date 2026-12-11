@@ -1,4 +1,6 @@
 import os
+import asyncio
+import time
 import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -11,6 +13,30 @@ SERVER_URLS = [
     os.getenv("GAME_SERVER_3_URL", "").rstrip("/"),
 ]
 SERVER_URLS = [url for url in SERVER_URLS if url]
+SERVICE_IDS = [
+    os.getenv("GAME_SERVER_1_SERVICE_ID", ""),
+    os.getenv("GAME_SERVER_2_SERVICE_ID", ""),
+    os.getenv("GAME_SERVER_3_SERVICE_ID", ""),
+]
+RENDER_API_KEY = os.getenv("RENDER_API_KEY", "")
+CPU_LIMIT = float(os.getenv("OVERLOAD_CPU_PERCENT", "85"))
+MEMORY_LIMIT = float(os.getenv("OVERLOAD_MEMORY_PERCENT", "85"))
+OVERLOAD_CHECKS = int(os.getenv("OVERLOAD_CONSECUTIVE_CHECKS", "3"))
+MONITOR_INTERVAL = int(os.getenv("OVERLOAD_MONITOR_INTERVAL_SECONDS", "30"))
+RESTART_COOLDOWN = int(os.getenv("OVERLOAD_RESTART_COOLDOWN_SECONDS", "600"))
+RECOVERY_GRACE = int(os.getenv("OVERLOAD_RECOVERY_GRACE_SECONDS", "90"))
+
+worker_states = {
+    index: {
+        "overload_checks": 0,
+        "restarting": False,
+        "last_restart_attempt": 0.0,
+        "restart_started_at": 0.0,
+        "last_error": None,
+    }
+    for index in range(len(SERVER_URLS))
+}
+monitor_task = None
 
 def authorize(value: str | None):
     if not TOKEN:
@@ -27,16 +53,124 @@ class PlayerRequest(BaseModel):
 
 async def get_workers():
     workers = []
-    async with httpx.AsyncClient(timeout=3.0) as client:
-        for url in SERVER_URLS:
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for index, url in enumerate(SERVER_URLS):
+            state = worker_states.get(index, {})
             try:
                 response = await client.get(f"{url}/status")
                 response.raise_for_status()
                 data = response.json()
-                workers.append({"url": url, "active_sessions": data.get("active_sessions", 0), "healthy": True})
+                workers.append({
+                    "url": url,
+                    "active_sessions": data.get("active_sessions", 0),
+                    "active_players": data.get("active_players", 0),
+                    "cpu_percent": data.get("cpu_percent"),
+                    "memory_percent": data.get("memory_percent"),
+                    "healthy": True,
+                    "restarting": state.get("restarting", False),
+                })
             except (httpx.HTTPError, ValueError):
-                workers.append({"url": url, "active_sessions": 10**9, "healthy": False})
+                workers.append({
+                    "url": url,
+                    "active_sessions": 10**9,
+                    "healthy": False,
+                    "restarting": state.get("restarting", False),
+                })
     return workers
+
+async def overload_monitor():
+    while True:
+        try:
+            if RENDER_API_KEY:
+                workers = await get_workers()
+                now = time.monotonic()
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    for index, worker in enumerate(workers):
+                        state = worker_states.get(index)
+                        if state is None or index >= len(SERVICE_IDS):
+                            continue
+                        service_id = SERVICE_IDS[index]
+                        if not service_id:
+                            state["last_error"] = "Missing Render service ID"
+                            continue
+
+                        if state["restarting"]:
+                            if now - state["restart_started_at"] >= RECOVERY_GRACE and worker["healthy"]:
+                                cpu = worker.get("cpu_percent")
+                                memory = worker.get("memory_percent")
+                                recovered = (
+                                    cpu is not None and memory is not None
+                                    and cpu < CPU_LIMIT and memory < MEMORY_LIMIT
+                                )
+                                state["recovery_checks"] = state.get("recovery_checks", 0) + 1 if recovered else 0
+                                if state["recovery_checks"] >= 2:
+                                    state["restarting"] = False
+                                    state["overload_checks"] = 0
+                                    state["recovery_checks"] = 0
+                                    state["last_error"] = None
+                            continue
+
+                        if not worker["healthy"]:
+                            state["overload_checks"] = 0
+                            continue
+                        cpu = worker.get("cpu_percent")
+                        memory = worker.get("memory_percent")
+                        if cpu is None or memory is None:
+                            state["overload_checks"] = 0
+                            state["last_error"] = "Worker metrics unavailable"
+                            continue
+
+                        if cpu >= CPU_LIMIT or memory >= MEMORY_LIMIT:
+                            state["overload_checks"] += 1
+                        else:
+                            state["overload_checks"] = 0
+                            state["last_error"] = None
+
+                        if state["overload_checks"] < OVERLOAD_CHECKS:
+                            continue
+                        if now - state["last_restart_attempt"] < RESTART_COOLDOWN:
+                            continue
+
+                        state["last_restart_attempt"] = now
+                        state["overload_checks"] = 0
+                        try:
+                            restart = await client.post(
+                                f"https://api.render.com/v1/services/{service_id}/restart",
+                                headers={
+                                    "Authorization": f"Bearer {RENDER_API_KEY}",
+                                    "Accept": "application/json",
+                                },
+                            )
+                            if restart.status_code in (200, 202):
+                                state["restarting"] = True
+                                state["restart_started_at"] = now
+                                state["recovery_checks"] = 0
+                                state["last_error"] = None
+                            else:
+                                state["last_error"] = f"Render restart returned HTTP {restart.status_code}"
+                        except httpx.HTTPError as exc:
+                            state["last_error"] = f"Render API request failed: {type(exc).__name__}"
+        except Exception as exc:
+            # Keep the controller alive if one monitoring pass fails.
+            app.state.monitor_error = type(exc).__name__
+        await asyncio.sleep(max(10, MONITOR_INTERVAL))
+
+@app.on_event("startup")
+async def start_overload_monitor():
+    global monitor_task
+    if monitor_task is None or monitor_task.done():
+        monitor_task = asyncio.create_task(overload_monitor())
+
+@app.on_event("shutdown")
+async def stop_overload_monitor():
+    global monitor_task
+    if monitor_task is not None:
+        monitor_task.cancel()
+        try:
+            await monitor_task
+        except asyncio.CancelledError:
+            pass
+        monitor_task = None
 
 @app.get("/")
 def root():
@@ -51,7 +185,7 @@ async def health():
 async def allocate(body: AllocateRequest, authorization: str | None = Header(default=None)):
     authorize(authorization)
     workers = await get_workers()
-    available = [w for w in workers if w["healthy"] and w["active_sessions"] < 100]
+    available = [w for w in workers if w["healthy"] and not w.get("restarting", False) and w["active_sessions"] < 100]
     if not available:
         raise HTTPException(503, "No healthy game servers available")
     chosen = min(available, key=lambda w: w["active_sessions"])
@@ -68,7 +202,26 @@ async def allocate(body: AllocateRequest, authorization: str | None = Header(def
 @app.get("/servers")
 async def servers(authorization: str | None = Header(default=None)):
     authorize(authorization)
-    return {"servers": await get_workers()}
+    return {
+        "servers": await get_workers(),
+        "overload_monitor": {
+            "enabled": bool(RENDER_API_KEY),
+            "cpu_threshold_percent": CPU_LIMIT,
+            "memory_threshold_percent": MEMORY_LIMIT,
+            "consecutive_checks": OVERLOAD_CHECKS,
+            "interval_seconds": MONITOR_INTERVAL,
+            "restart_cooldown_seconds": RESTART_COOLDOWN,
+            "workers": [
+                {
+                    "worker": index + 1,
+                    "restarting": state["restarting"],
+                    "overload_checks": state["overload_checks"],
+                    "last_error": state["last_error"],
+                }
+                for index, state in worker_states.items()
+            ],
+        },
+    }
 
 
 @app.post("/test-allocation")
