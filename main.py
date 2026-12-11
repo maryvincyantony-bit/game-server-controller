@@ -490,12 +490,26 @@ async def forward_session_action(session_id: str, action: str, player_id: str):
     return response.json()
 
 @app.post("/sessions/{session_id}/join")
-async def join_managed_session(session_id: str, body: PlayerRequest, authorization: str | None = Header(default=None)):
-    authorize(authorization)
+async def join_managed_session(session_id: str, body: PlayerRequest):
+    """Public player entry point. The returned reconnect token is the player's credential."""
+    session = session_registry.get(session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
     result = await forward_session_action(session_id, "join", body.player_id)
     reconnect_token = secrets.token_urlsafe(32)
     save_player_record(session_id, body.player_id, reconnect_token, True)
-    return {"session_id": session_id, **result, "reconnect_token": reconnect_token}
+    websocket_url = (
+        session["server_url"].replace("https://", "wss://", 1)
+        .replace("http://", "ws://", 1)
+        + f"/ws/{session_id}?player_id={quote(body.player_id, safe='')}"
+    )
+    return {
+        "session_id": session_id,
+        **result,
+        "reconnect_token": reconnect_token,
+        "server_url": session["server_url"],
+        "websocket_url": websocket_url,
+    }
 
 @app.post("/sessions/{session_id}/leave")
 async def leave_managed_session(session_id: str, body: PlayerRequest, authorization: str | None = Header(default=None)):
@@ -556,25 +570,49 @@ async def get_session_recovery(
 async def reconnect_session_player(
     session_id: str,
     body: ReconnectRequest,
-    authorization: str | None = Header(default=None),
 ):
-    authorize(authorization)
-    session = session_registry.get(session_id)
-    if session is None:
+    """
+    Player-facing reconnect endpoint. The reconnect token is the credential;
+    INTERNAL_API_TOKEN is never sent to a browser or game client.
+    """
+    old = session_registry.get(session_id)
+    if old is None:
         raise HTTPException(404, "Session not found")
     if not verify_player_reconnect(session_id, body.player_id, body.reconnect_token):
         raise HTTPException(401, "Invalid player reconnect credentials")
-    if session.get("status") != "active":
-        return {
-            "reconnected": False,
-            "status": session.get("status"),
-            "recovery_required": True,
-            "message": "The original worker session was interrupted. Fetch recovery data and allocate a replacement session.",
-            "checkpoint": load_game_checkpoint(session_id),
-        }
-    result = await forward_session_action(session_id, "join", body.player_id)
-    save_player_record(session_id, body.player_id, body.reconnect_token, True)
-    return {"reconnected": True, "session_id": session_id, **result}
+
+    if old.get("status") == "interrupted":
+        target_id = load_recovery_target(session_id)
+        if not target_id:
+            raise HTTPException(409, "Session is interrupted but has not been recovered yet")
+        recovered_from = session_id
+    elif old.get("status") == "active":
+        target_id = session_id
+        recovered_from = None
+    else:
+        raise HTTPException(410, "Session is closed")
+
+    target = session_registry.get(target_id)
+    if target is None or target.get("status") != "active":
+        raise HTTPException(503, "Replacement session is not available")
+
+    result = await forward_session_action(target_id, "join", body.player_id)
+    save_player_record(target_id, body.player_id, body.reconnect_token, True)
+    websocket_url = (
+        target["server_url"].replace("https://", "wss://", 1)
+        .replace("http://", "ws://", 1)
+        + f"/ws/{target_id}?player_id={quote(body.player_id, safe='')}"
+    )
+    return {
+        "reconnected": True,
+        "session_id": target_id,
+        "old_session_id": session_id,
+        "recovered_from": recovered_from,
+        **result,
+        "server_url": target["server_url"],
+        "websocket_url": websocket_url,
+        "checkpoint_available": load_game_checkpoint(target_id) is not None,
+    }
 
 
 
@@ -786,6 +824,13 @@ async def recover_interrupted_session(
                         reconnect_token_hash = EXCLUDED.reconnect_token_hash,
                         connected = FALSE, updated_at = NOW()
                 """, (new_id, player_id, token_hash))
+            cur.execute("""
+                INSERT INTO game_session_recoveries (old_session_id, new_session_id, created_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (old_session_id) DO UPDATE SET
+                    new_session_id = EXCLUDED.new_session_id,
+                    created_at = NOW()
+            """, (session_id, new_id))
         conn.commit()
     session_registry[new_id] = record
     return {
@@ -892,6 +937,13 @@ def ensure_session_tables():
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS game_session_recoveries (
+                    old_session_id TEXT PRIMARY KEY REFERENCES game_sessions(session_id),
+                    new_session_id TEXT NOT NULL REFERENCES game_sessions(session_id),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
         conn.commit()
 
 
@@ -940,6 +992,17 @@ def verify_player_reconnect(session_id: str, player_id: str, reconnect_token: st
             """, (session_id, player_id))
             row = cur.fetchone()
     return bool(row and secrets.compare_digest(row[0], token_hash))
+
+
+def load_recovery_target(old_session_id: str):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT new_session_id FROM game_session_recoveries WHERE old_session_id = %s",
+                (old_session_id,),
+            )
+            row = cur.fetchone()
+    return row[0] if row else None
 
 
 def save_game_checkpoint(session_id: str, state: dict):
