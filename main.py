@@ -1723,6 +1723,9 @@ async def load_world_and_create_session(
         "world_name": world[0],
         "worker_url": worker_url,
         "world_cache": loaded.json(),
+        "game_url": f"{worker_url}/worlds/{world_id}/content",
+        "manifest_url": f"{worker_url}/worlds/{world_id}/manifest",
+        "levels_url": f"{worker_url}/worlds/{world_id}/levels",
         "session": session_record,
         "join_endpoint": f"/sessions/{session_id}/join",
     }
