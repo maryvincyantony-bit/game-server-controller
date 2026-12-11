@@ -229,7 +229,7 @@ async def test_allocation(authorization: str | None = Header(default=None)):
     """Create a short-lived test session on the least-loaded healthy worker, then remove it."""
     authorize(authorization)
     workers = await get_workers()
-    available = [w for w in workers if w["healthy"] and w["active_sessions"] < 100]
+    available = [w for w in workers if w["healthy"] and not w.get("restarting", False) and w["active_sessions"] < 100]
     if not available:
         raise HTTPException(503, "No healthy game servers available")
     chosen = min(available, key=lambda w: w["active_sessions"])
@@ -278,7 +278,7 @@ session_registry: dict[str, dict] = {}
 async def create_managed_session(body: AllocateRequest, authorization: str | None = Header(default=None)):
     authorize(authorization)
     workers = await get_workers()
-    available = [w for w in workers if w["healthy"] and w["active_sessions"] < 100]
+    available = [w for w in workers if w["healthy"] and not w.get("restarting", False) and w["active_sessions"] < 100]
     if not available:
         raise HTTPException(503, "No healthy game servers available")
     chosen = min(available, key=lambda w: w["active_sessions"])
