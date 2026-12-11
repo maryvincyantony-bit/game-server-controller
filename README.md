@@ -62,3 +62,40 @@ The game client must implement `restoreGameState(data)` for its own game schema.
 - `POST /sessions/{id}/recover`: recover an interrupted session (Bearer token).
 
 This is still a multiplayer game-server prototype, not a complete production game platform. Add application-specific state validation, rate limiting/abuse controls, TLS-only client access, reconnect expiry/rotation, observability and load testing before public production use. Google Drive is for static assets/backups only; do not use it for real-time player traffic.
+
+
+## Folder-based HTML worlds
+
+Package each game folder as a ZIP before uploading it. The ZIP must contain
+`index.html` at its root, or exactly one enclosing game folder containing
+`index.html`. Keep relative folders such as `assets/`, `scripts/`, and
+`levels/` inside the ZIP so the browser can resolve the original paths.
+
+Example:
+
+```text
+my-game.zip
+  index.html
+  assets/
+  scripts/
+  levels/
+    level-01/
+      index.html
+    level-02/
+      index.html
+```
+
+Register the ZIP using the existing `POST /storage/upload` and
+`POST /worlds/register` endpoints, then call `POST /worlds/{world_id}/load`.
+The load response now includes:
+
+- `game_url`: the world's HTML entrypoint on the selected worker.
+- `manifest_url`: a JSON manifest of the loaded world and its levels.
+- `levels_url`: a JSON list of level entrypoints.
+- `join_endpoint`: the session's player-join endpoint.
+
+Each worker serves the extracted HTML and static assets under
+`/worlds/{world_id}/content/{path}`. It exposes
+`GET /worlds/{world_id}/manifest` and `GET /worlds/{world_id}/levels`.
+The HTML game itself must implement its own game logic; the server handles
+world file delivery, session allocation, player transport and state recovery.
