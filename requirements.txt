@@ -7,3 +7,4 @@ google-auth>=2.35,<3
 psycopg[binary]>=3.2,<4
 cryptography>=44,<47
 google-auth-oauthlib>=1.2,<2
+python-multipart>=0.0.20,<1
