@@ -1571,3 +1571,145 @@ def delete_stored_drive_file(
         "freed_app_bytes": size_bytes,
         "message": "The single Drive copy and its PostgreSQL index record were deleted.",
     }
+
+
+# World catalog and Drive-backed world loading.
+class WorldRegisterRequest(BaseModel):
+    world_name: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9 _-]*$")
+    drive_file_id: str = Field(min_length=5, max_length=200)
+
+class WorldLoadRequest(BaseModel):
+    player_limit: int = Field(default=20, ge=1, le=100)
+
+def ensure_world_tables():
+    ensure_storage_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS world_catalog (
+                    id BIGSERIAL PRIMARY KEY,
+                    world_name TEXT NOT NULL UNIQUE,
+                    drive_file_id TEXT NOT NULL REFERENCES drive_files(drive_file_id),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
+        conn.commit()
+
+@app.post("/worlds/register")
+def register_world(body: WorldRegisterRequest, authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    ensure_world_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT file_name, mime_type, size_bytes FROM drive_files WHERE drive_file_id = %s",
+                (body.drive_file_id,),
+            )
+            file_row = cur.fetchone()
+            if not file_row:
+                raise HTTPException(404, "Upload the world ZIP through /storage/upload first")
+            if not file_row[0].lower().endswith(".zip"):
+                raise HTTPException(415, "World packages must be ZIP files")
+            cur.execute("""
+                INSERT INTO world_catalog(world_name, drive_file_id)
+                VALUES (%s, %s)
+                ON CONFLICT (world_name) DO UPDATE SET
+                    drive_file_id = EXCLUDED.drive_file_id,
+                    updated_at = NOW()
+                RETURNING id, world_name, drive_file_id, created_at
+            """, (body.world_name, body.drive_file_id))
+            row = cur.fetchone()
+        conn.commit()
+    return {
+        "registered": True,
+        "world": {
+            "world_id": int(row[0]),
+            "world_name": row[1],
+            "drive_file_id": row[2],
+            "archive_name": file_row[0],
+            "archive_bytes": int(file_row[2]),
+            "created_at": row[3].isoformat(),
+        },
+    }
+
+@app.get("/worlds")
+def list_worlds(authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    ensure_world_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT w.id, w.world_name, w.drive_file_id, f.file_name,
+                       f.size_bytes, w.created_at
+                FROM world_catalog w
+                JOIN drive_files f ON f.drive_file_id = w.drive_file_id
+                ORDER BY w.created_at DESC
+            """)
+            rows = cur.fetchall()
+    return {
+        "worlds": [
+            {
+                "world_id": int(row[0]),
+                "world_name": row[1],
+                "drive_file_id": row[2],
+                "archive_name": row[3],
+                "archive_bytes": int(row[4]),
+                "created_at": row[5].isoformat(),
+            }
+            for row in rows
+        ],
+        "count": len(rows),
+    }
+
+@app.post("/worlds/{world_id}/load")
+async def load_world_and_create_session(
+    world_id: int,
+    body: WorldLoadRequest,
+    authorization: str | None = Header(default=None),
+):
+    authorize(authorization)
+    ensure_world_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT world_name, drive_file_id FROM world_catalog WHERE id = %s",
+                (world_id,),
+            )
+            world = cur.fetchone()
+    if not world:
+        raise HTTPException(404, "World not found")
+    workers = await get_workers()
+    available = [
+        item for item in workers
+        if item["healthy"] and not item.get("restarting", False)
+        and item["active_sessions"] < 100
+    ]
+    if not available:
+        raise HTTPException(503, "No healthy game servers available")
+    chosen = min(available, key=lambda item: item["active_sessions"])
+    worker_url = chosen["url"]
+    async with httpx.AsyncClient(timeout=300.0) as client:
+        loaded = await client.post(
+            f"{worker_url}/worlds/load",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={"world_id": world_id, "drive_file_id": world[1]},
+        )
+        if loaded.status_code >= 400:
+            raise HTTPException(loaded.status_code, loaded.text[:300])
+        created = await client.post(
+            f"{worker_url}/sessions",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={"game_id": f"world-{world_id}", "player_limit": body.player_limit},
+        )
+        if created.status_code >= 400:
+            raise HTTPException(created.status_code, created.text[:300])
+    return {
+        "world_loaded": True,
+        "world_id": world_id,
+        "world_name": world[0],
+        "worker_url": worker_url,
+        "world_cache": loaded.json(),
+        "session": created.json(),
+        "join_endpoint": f"/sessions/{created.json().get('session_id')}/join",
+    }
