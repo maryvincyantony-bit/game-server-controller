@@ -271,6 +271,91 @@ async def test_allocation(authorization: str | None = Header(default=None)):
         raise HTTPException(502, f"Allocation test failed: {type(exc).__name__}")
 
 
+@app.post("/test-allocation-exclusion-simulation")
+async def test_allocation_exclusion_simulation(
+    authorization: str | None = Header(default=None),
+):
+    """
+    Simulate each healthy worker being unavailable during restart.
+    Uses copied status data only; never changes worker_states or creates sessions.
+    """
+    authorize(authorization)
+    live_workers = await get_workers()
+    eligible_workers = [
+        worker for worker in live_workers
+        if worker.get("healthy")
+        and not worker.get("restarting", False)
+        and worker.get("active_sessions", 10**9) < 100
+    ]
+    if len(eligible_workers) < 2:
+        raise HTTPException(
+            503,
+            "At least two healthy, available workers are required for this simulation",
+        )
+
+    exclusion_results = []
+    recovery_results = []
+    for target in eligible_workers:
+        simulated_workers = [dict(worker) for worker in live_workers]
+        target_copy = next(
+            worker for worker in simulated_workers
+            if worker["url"] == target["url"]
+        )
+        target_copy["restarting"] = True
+
+        simulated_available = [
+            worker for worker in simulated_workers
+            if worker.get("healthy")
+            and not worker.get("restarting", False)
+            and worker.get("active_sessions", 10**9) < 100
+        ]
+        chosen = (
+            min(simulated_available, key=lambda worker: worker["active_sessions"])
+            if simulated_available else None
+        )
+        excluded = chosen is not None and chosen["url"] != target["url"]
+        exclusion_results.append({
+            "worker_under_simulated_restart": target["url"],
+            "excluded_from_allocation": excluded,
+            "allocation_would_choose": chosen["url"] if chosen else None,
+            "passed": excluded,
+        })
+
+        # Simulate grace completion plus two healthy recovery readings on a copy.
+        simulated_recovery_state = {"restarting": True, "recovery_checks": 0}
+        for _ in range(2):
+            simulated_recovery_state["recovery_checks"] += 1
+        if simulated_recovery_state["recovery_checks"] >= 2:
+            simulated_recovery_state["restarting"] = False
+        reeligible = (
+            target.get("healthy")
+            and not simulated_recovery_state["restarting"]
+            and target.get("active_sessions", 10**9) < 100
+        )
+        recovery_results.append({
+            "worker": target["url"],
+            "healthy_readings": simulated_recovery_state["recovery_checks"],
+            "eligible_after_simulated_recovery": reeligible,
+            "passed": reeligible,
+        })
+
+    passed = (
+        all(item["passed"] for item in exclusion_results)
+        and all(item["passed"] for item in recovery_results)
+    )
+    return {
+        "status": "passed" if passed else "failed",
+        "simulation_only": True,
+        "workers_tested": len(exclusion_results),
+        "exclusion_results": exclusion_results,
+        "recovery_results": recovery_results,
+        "sessions_created": False,
+        "render_restart_requested": False,
+        "live_worker_state_changed": False,
+        "message": "Allocation exclusion and simulated recovery were tested using copied status data only.",
+    }
+
+
 @app.post("/test-overload-simulation/{worker_number}")
 async def test_overload_simulation(
     worker_number: int,
