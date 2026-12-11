@@ -465,6 +465,11 @@ async def forward_session_action(session_id: str, action: str, player_id: str):
     session = session_registry.get(session_id)
     if session is None:
         raise HTTPException(404, "Session not found in controller registry")
+    if session.get("status", "active") != "active":
+        raise HTTPException(
+            409,
+            "Session was interrupted by a worker restart. The live game state was not restored; create a replacement session and reconnect players.",
+        )
     async with httpx.AsyncClient(timeout=5.0) as client:
         response = await client.post(
             f"{session['server_url']}/sessions/{session_id}/{action}",
