@@ -1,6 +1,8 @@
 import os
 import asyncio
 import time
+import hashlib
+import json
 import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -50,6 +52,13 @@ class AllocateRequest(BaseModel):
 
 class PlayerRequest(BaseModel):
     player_id: str = Field(min_length=1, max_length=100)
+
+class ReconnectRequest(BaseModel):
+    player_id: str = Field(min_length=1, max_length=100)
+    reconnect_token: str = Field(min_length=20, max_length=200)
+
+class CheckpointRequest(BaseModel):
+    data: dict
 
 async def get_workers():
     workers = []
@@ -484,13 +493,89 @@ async def forward_session_action(session_id: str, action: str, player_id: str):
 async def join_managed_session(session_id: str, body: PlayerRequest, authorization: str | None = Header(default=None)):
     authorize(authorization)
     result = await forward_session_action(session_id, "join", body.player_id)
-    return {"session_id": session_id, **result}
+    reconnect_token = secrets.token_urlsafe(32)
+    save_player_record(session_id, body.player_id, reconnect_token, True)
+    return {"session_id": session_id, **result, "reconnect_token": reconnect_token}
 
 @app.post("/sessions/{session_id}/leave")
 async def leave_managed_session(session_id: str, body: PlayerRequest, authorization: str | None = Header(default=None)):
     authorize(authorization)
     result = await forward_session_action(session_id, "leave", body.player_id)
+    # Retain the reconnect credential while marking the player disconnected.
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE game_session_players SET connected = FALSE, updated_at = NOW()
+                WHERE session_id = %s AND player_id = %s
+            """, (session_id, body.player_id))
+        conn.commit()
     return {"session_id": session_id, **result}
+
+@app.post("/sessions/{session_id}/checkpoint")
+async def write_session_checkpoint(
+    session_id: str,
+    body: CheckpointRequest,
+    authorization: str | None = Header(default=None),
+):
+    authorize(authorization)
+    session = session_registry.get(session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    if session.get("status") != "active":
+        raise HTTPException(409, "Session is interrupted; save checkpoints only while active")
+    save_game_checkpoint(session_id, body.data)
+    return {"saved": True, "session_id": session_id, "max_bytes": 65536}
+
+
+@app.get("/sessions/{session_id}/recovery")
+async def get_session_recovery(
+    session_id: str,
+    authorization: str | None = Header(default=None),
+):
+    authorize(authorization)
+    session = session_registry.get(session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT player_id, connected FROM game_session_players
+                WHERE session_id = %s ORDER BY player_id
+            """, (session_id,))
+            players = [{"player_id": row[0], "connected": row[1]} for row in cur.fetchall()]
+    return {
+        "session": session,
+        "players": players,
+        "checkpoint": load_game_checkpoint(session_id),
+        "recovery_ready": session.get("status") == "interrupted",
+        "note": "Checkpoint data must be restored by the game application; live worker memory is not restored automatically.",
+    }
+
+
+@app.post("/sessions/{session_id}/reconnect")
+async def reconnect_session_player(
+    session_id: str,
+    body: ReconnectRequest,
+    authorization: str | None = Header(default=None),
+):
+    authorize(authorization)
+    session = session_registry.get(session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    if not verify_player_reconnect(session_id, body.player_id, body.reconnect_token):
+        raise HTTPException(401, "Invalid player reconnect credentials")
+    if session.get("status") != "active":
+        return {
+            "reconnected": False,
+            "status": session.get("status"),
+            "recovery_required": True,
+            "message": "The original worker session was interrupted. Fetch recovery data and allocate a replacement session.",
+            "checkpoint": load_game_checkpoint(session_id),
+        }
+    result = await forward_session_action(session_id, "join", body.player_id)
+    save_player_record(session_id, body.player_id, body.reconnect_token, True)
+    return {"reconnected": True, "session_id": session_id, **result}
+
 
 @app.delete("/sessions/{session_id}")
 async def delete_managed_session(session_id: str, authorization: str | None = Header(default=None)):
@@ -569,6 +654,23 @@ def ensure_session_tables():
                 )
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS game_sessions_status_idx ON game_sessions(status)")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS game_session_players (
+                    session_id TEXT NOT NULL REFERENCES game_sessions(session_id),
+                    player_id TEXT NOT NULL,
+                    reconnect_token_hash TEXT NOT NULL,
+                    connected BOOLEAN NOT NULL DEFAULT TRUE,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (session_id, player_id)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS game_session_checkpoints (
+                    session_id TEXT PRIMARY KEY REFERENCES game_sessions(session_id),
+                    state JSONB NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
         conn.commit()
 
 
@@ -589,6 +691,60 @@ def save_session_record(session: dict):
                     interrupted_at = NULL
             """, (session["session_id"], session["game_id"], session["player_limit"], session["server_url"]))
         conn.commit()
+
+
+def save_player_record(session_id: str, player_id: str, reconnect_token: str, connected: bool = True):
+    token_hash = hashlib.sha256(reconnect_token.encode("utf-8")).hexdigest()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO game_session_players
+                    (session_id, player_id, reconnect_token_hash, connected, updated_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (session_id, player_id) DO UPDATE SET
+                    reconnect_token_hash = EXCLUDED.reconnect_token_hash,
+                    connected = EXCLUDED.connected,
+                    updated_at = NOW()
+            """, (session_id, player_id, token_hash, connected))
+        conn.commit()
+
+
+def verify_player_reconnect(session_id: str, player_id: str, reconnect_token: str):
+    token_hash = hashlib.sha256(reconnect_token.encode("utf-8")).hexdigest()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT reconnect_token_hash FROM game_session_players
+                WHERE session_id = %s AND player_id = %s
+            """, (session_id, player_id))
+            row = cur.fetchone()
+    return bool(row and secrets.compare_digest(row[0], token_hash))
+
+
+def save_game_checkpoint(session_id: str, state: dict):
+    encoded = json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+    if len(encoded.encode("utf-8")) > 65536:
+        raise HTTPException(413, "Checkpoint exceeds the 64 KiB limit")
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO game_session_checkpoints(session_id, state, updated_at)
+                VALUES (%s, %s::jsonb, NOW())
+                ON CONFLICT (session_id) DO UPDATE SET
+                    state = EXCLUDED.state, updated_at = NOW()
+            """, (session_id, encoded))
+        conn.commit()
+
+
+def load_game_checkpoint(session_id: str):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT state, updated_at FROM game_session_checkpoints WHERE session_id = %s",
+                (session_id,),
+            )
+            row = cur.fetchone()
+    return {"data": row[0], "updated_at": row[1].isoformat()} if row else None
 
 
 def close_session_record(session_id: str):
