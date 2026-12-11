@@ -601,3 +601,92 @@ def list_stored_drive_files(authorization: str | None = Header(default=None)):
         ],
         "count": len(rows),
     }
+
+
+# Download and delete only files tracked by this application's PostgreSQL index.
+import io
+from urllib.parse import quote
+from fastapi.responses import StreamingResponse
+from googleapiclient.http import MediaIoBaseDownload
+
+@app.get("/storage/files/{drive_file_id}/download")
+def download_stored_drive_file(
+    drive_file_id: str,
+    authorization: str | None = Header(default=None),
+):
+    authorize(authorization)
+    ensure_storage_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT slot, file_name, mime_type FROM drive_files WHERE drive_file_id = %s",
+                (drive_file_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "File is not present in this application's storage index")
+
+    slot, file_name, mime_type = int(row[0]), row[1], row[2]
+    try:
+        credentials = get_google_credentials(slot)
+        drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
+        request = drive.files().get_media(fileId=drive_file_id)
+        content = io.BytesIO()
+        downloader = MediaIoBaseDownload(content, request, chunksize=8 * 1024 * 1024)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+        content.seek(0)
+    except Exception as exc:
+        raise HTTPException(502, f"Google Drive download failed: {type(exc).__name__}")
+
+    encoded_name = quote(file_name, safe="")
+    return StreamingResponse(
+        content,
+        media_type=mime_type,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
+    )
+
+
+@app.delete("/storage/files/{drive_file_id}")
+def delete_stored_drive_file(
+    drive_file_id: str,
+    authorization: str | None = Header(default=None),
+):
+    authorize(authorization)
+    ensure_storage_tables()
+
+    # Lock the index row so two delete requests cannot race.
+    with db_connect() as conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT slot, file_name, size_bytes FROM drive_files WHERE drive_file_id = %s FOR UPDATE",
+                    (drive_file_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise HTTPException(404, "File is not present in this application's storage index")
+
+                slot, file_name, size_bytes = int(row[0]), row[1], int(row[2])
+                credentials = get_google_credentials(slot)
+                drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
+                # Delete the Drive object first; keep the index intact if Google rejects the request.
+                drive.files().delete(fileId=drive_file_id).execute()
+                cur.execute("DELETE FROM drive_files WHERE drive_file_id = %s", (drive_file_id,))
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception as exc:
+            conn.rollback()
+            raise HTTPException(502, f"Google Drive deletion failed: {type(exc).__name__}")
+
+    return {
+        "deleted": True,
+        "drive_file_id": drive_file_id,
+        "slot": slot,
+        "file_name": file_name,
+        "freed_app_bytes": size_bytes,
+        "message": "The single Drive copy and its PostgreSQL index record were deleted.",
+    }
