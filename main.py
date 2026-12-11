@@ -866,7 +866,7 @@ async def delete_managed_session(session_id: str, authorization: str | None = He
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 
 import psycopg
 from cryptography.fernet import Fernet, InvalidToken
@@ -1487,7 +1487,6 @@ def list_stored_drive_files(authorization: str | None = Header(default=None)):
 
 # Download and delete only files tracked by this application's PostgreSQL index.
 import io
-from urllib.parse import quote
 from fastapi.responses import StreamingResponse
 from googleapiclient.http import MediaIoBaseDownload
 
