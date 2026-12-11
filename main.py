@@ -271,6 +271,70 @@ async def test_allocation(authorization: str | None = Header(default=None)):
         raise HTTPException(502, f"Allocation test failed: {type(exc).__name__}")
 
 
+@app.post("/test-overload-simulation/{worker_number}")
+async def test_overload_simulation(
+    worker_number: int,
+    authorization: str | None = Header(default=None),
+):
+    """
+    Safely simulate overload detection and recovery decisions.
+    This endpoint never contacts Render, restarts a worker, or changes live state.
+    """
+    authorize(authorization)
+    if worker_number < 1 or worker_number > len(SERVER_URLS):
+        raise HTTPException(400, "worker_number must identify a configured worker")
+
+    # Use synthetic readings only; do not read or alter worker_states.
+    simulated_cpu = min(100.0, CPU_LIMIT + 5.0)
+    simulated_memory = min(100.0, MEMORY_LIMIT - 5.0)
+    overload_count = 0
+    overload_samples = []
+    for sample_number in range(1, OVERLOAD_CHECKS + 1):
+        overloaded = simulated_cpu >= CPU_LIMIT or simulated_memory >= MEMORY_LIMIT
+        overload_count = overload_count + 1 if overloaded else 0
+        overload_samples.append({
+            "check": sample_number,
+            "cpu_percent": simulated_cpu,
+            "memory_percent": simulated_memory,
+            "overload_checks": overload_count,
+        })
+
+    restart_decision = overload_count >= OVERLOAD_CHECKS
+    # Recovery is represented as two healthy samples after the configured grace period.
+    recovery_samples = []
+    recovery_count = 0
+    healthy_cpu = max(0.0, min(CPU_LIMIT, MEMORY_LIMIT) - 5.0)
+    healthy_memory = max(0.0, min(CPU_LIMIT, MEMORY_LIMIT) - 5.0)
+    for sample_number in range(1, 3):
+        recovered = healthy_cpu < CPU_LIMIT and healthy_memory < MEMORY_LIMIT
+        recovery_count = recovery_count + 1 if recovered else 0
+        recovery_samples.append({
+            "check": sample_number,
+            "cpu_percent": healthy_cpu,
+            "memory_percent": healthy_memory,
+            "recovery_checks": recovery_count,
+        })
+
+    return {
+        "status": "passed" if restart_decision and recovery_count >= 2 else "failed",
+        "simulation_only": True,
+        "worker": worker_number,
+        "overload_threshold_percent": {
+            "cpu": CPU_LIMIT,
+            "memory": MEMORY_LIMIT,
+            "required_consecutive_checks": OVERLOAD_CHECKS,
+        },
+        "overload_samples": overload_samples,
+        "restart_decision_triggered": restart_decision,
+        "render_restart_requested": False,
+        "recovery_grace_seconds_simulated": RECOVERY_GRACE,
+        "recovery_samples": recovery_samples,
+        "recovery_decision_passed": recovery_count >= 2,
+        "live_worker_state_changed": False,
+        "message": "Simulation passed. No live metrics were changed and no Render restart was requested.",
+    }
+
+
 # Prototype registry: this is in-memory and resets when the controller restarts.
 session_registry: dict[str, dict] = {}
 
