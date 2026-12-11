@@ -412,3 +412,192 @@ def get_google_credentials(slot: int):
         return credentials
     except (InvalidToken, ValueError, TypeError):
         raise HTTPException(500, "Stored Google credentials could not be decrypted; reconnect this Drive")
+
+
+# Storage quota reporting and single-copy Drive uploads.
+from pathlib import Path
+from fastapi import UploadFile, File
+from googleapiclient.http import MediaIoBaseUpload
+
+DRIVE_APP_CAP_BYTES = 15 * 1024 * 1024 * 1024
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_DRIVE_UPLOAD_BYTES", str(100 * 1024 * 1024)))
+
+def ensure_storage_tables():
+    ensure_drive_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS drive_files (
+                    id BIGSERIAL PRIMARY KEY,
+                    drive_file_id TEXT NOT NULL UNIQUE,
+                    slot SMALLINT NOT NULL REFERENCES google_drive_accounts(slot),
+                    file_name TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS drive_files_slot_idx ON drive_files(slot)")
+        conn.commit()
+
+def get_drive_snapshot(slot: int):
+    credentials = get_google_credentials(slot)
+    drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
+    about = drive.about().get(
+        fields="user(emailAddress),storageQuota(limit,usage,usageInDrive,usageInDriveTrash)"
+    ).execute()
+    quota = about.get("storageQuota") or {}
+    limit = int(quota["limit"]) if quota.get("limit") else None
+    usage = int(quota.get("usage", "0"))
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COALESCE(SUM(size_bytes), 0) FROM drive_files WHERE slot = %s", (slot,))
+            app_used = int(cur.fetchone()[0])
+    app_remaining = max(0, DRIVE_APP_CAP_BYTES - app_used)
+    google_remaining = max(0, limit - usage) if limit is not None else None
+    available = min(app_remaining, google_remaining) if google_remaining is not None else app_remaining
+    return {
+        "slot": slot,
+        "email": (about.get("user") or {}).get("emailAddress"),
+        "app_used_bytes": app_used,
+        "app_cap_bytes": DRIVE_APP_CAP_BYTES,
+        "app_remaining_bytes": app_remaining,
+        "google_used_bytes": usage,
+        "google_limit_bytes": limit,
+        "google_remaining_bytes": google_remaining,
+        "upload_available_bytes": available,
+        "connected": True,
+    }
+
+@app.get("/storage/status")
+def storage_status(authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    ensure_storage_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT slot FROM google_drive_accounts ORDER BY slot")
+            slots = [int(row[0]) for row in cur.fetchall()]
+    results = []
+    for slot in slots:
+        try:
+            results.append(get_drive_snapshot(slot))
+        except Exception as exc:
+            results.append({"slot": slot, "connected": False, "error": type(exc).__name__})
+    return {
+        "accounts": results,
+        "connected_count": len(slots),
+        "available_count": sum(1 for item in results if item.get("connected")),
+        "app_cap_per_account_bytes": DRIVE_APP_CAP_BYTES,
+        "app_cap_total_bytes": DRIVE_APP_CAP_BYTES * 3,
+        "note": "15 GiB per account is an application cap, not a change to Google's own quota.",
+    }
+
+@app.post("/storage/upload")
+def upload_to_balanced_drive(
+    file: UploadFile = File(...),
+    authorization: str | None = Header(default=None),
+):
+    authorize(authorization)
+    ensure_storage_tables()
+    safe_name = Path(file.filename or "upload.bin").name
+    mime_type = file.content_type or "application/octet-stream"
+    file.file.seek(0, 2)
+    size_bytes = file.file.tell()
+    file.file.seek(0)
+    if size_bytes <= 0:
+        raise HTTPException(400, "The uploaded file is empty")
+    if size_bytes > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"Upload exceeds the current {MAX_UPLOAD_BYTES}-byte upload limit")
+
+    # Serialize allocation decisions so simultaneous uploads cannot overbook a slot.
+    with db_connect() as conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(734921806)")
+                cur.execute("SELECT slot FROM google_drive_accounts ORDER BY slot")
+                slots = [int(row[0]) for row in cur.fetchall()]
+                candidates = []
+                for slot in slots:
+                    try:
+                        snapshot = get_drive_snapshot(slot)
+                        if snapshot["upload_available_bytes"] >= size_bytes:
+                            load = snapshot["app_used_bytes"] / DRIVE_APP_CAP_BYTES
+                            candidates.append((load, slot, snapshot))
+                    except Exception:
+                        continue
+                if not candidates:
+                    raise HTTPException(507, "No connected Drive currently has enough available storage")
+                _, chosen_slot, snapshot = min(candidates, key=lambda item: (item[0], item[1]))
+                credentials = get_google_credentials(chosen_slot)
+                drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
+                media = MediaIoBaseUpload(
+                    file.file,
+                    mimetype=mime_type,
+                    chunksize=8 * 1024 * 1024,
+                    resumable=True,
+                )
+                created = drive.files().create(
+                    body={"name": safe_name},
+                    media_body=media,
+                    fields="id,name,mimeType,size,createdTime",
+                ).execute()
+                drive_file_id = created.get("id")
+                if not drive_file_id:
+                    raise RuntimeError("Google Drive did not return a file ID")
+                try:
+                    cur.execute("""
+                        INSERT INTO drive_files(drive_file_id, slot, file_name, mime_type, size_bytes)
+                        VALUES (%s, %s, %s, %s, %s)
+                    """, (drive_file_id, chosen_slot, safe_name, mime_type, size_bytes))
+                except Exception:
+                    try:
+                        drive.files().delete(fileId=drive_file_id).execute()
+                    except Exception:
+                        pass
+                    raise
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception as exc:
+            conn.rollback()
+            raise HTTPException(502, f"Drive upload failed: {type(exc).__name__}")
+    return {
+        "status": "uploaded",
+        "stored_once": True,
+        "slot": chosen_slot,
+        "account": snapshot.get("email"),
+        "file": {
+            "id": drive_file_id,
+            "name": safe_name,
+            "mime_type": mime_type,
+            "size_bytes": size_bytes,
+        },
+        "message": "One copy was stored in one Google Drive account.",
+    }
+
+@app.get("/storage/files")
+def list_stored_drive_files(authorization: str | None = Header(default=None)):
+    authorize(authorization)
+    ensure_storage_tables()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT drive_file_id, slot, file_name, mime_type, size_bytes, created_at
+                FROM drive_files ORDER BY created_at DESC
+            """)
+            rows = cur.fetchall()
+    return {
+        "files": [
+            {
+                "drive_file_id": row[0],
+                "slot": int(row[1]),
+                "file_name": row[2],
+                "mime_type": row[3],
+                "size_bytes": int(row[4]),
+                "created_at": row[5].isoformat(),
+            }
+            for row in rows
+        ],
+        "count": len(rows),
+    }
