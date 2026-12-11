@@ -527,23 +527,57 @@ def upload_to_balanced_drive(
                         continue
                 if not candidates:
                     raise HTTPException(507, "No connected Drive currently has enough available storage")
-                _, chosen_slot, snapshot = min(candidates, key=lambda item: (item[0], item[1]))
-                credentials = get_google_credentials(chosen_slot)
-                drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
-                media = MediaIoBaseUpload(
-                    file.file,
-                    mimetype=mime_type,
-                    chunksize=8 * 1024 * 1024,
-                    resumable=True,
-                )
-                created = drive.files().create(
-                    body={"name": safe_name},
-                    media_body=media,
-                    fields="id,name,mimeType,size,createdTime",
-                ).execute()
-                drive_file_id = created.get("id")
-                if not drive_file_id:
-                    raise RuntimeError("Google Drive did not return a file ID")
+
+                # Try candidates from least-used to most-used. Only retry on an
+                # explicit Google HTTP rejection; ambiguous network/server errors
+                # stop here to avoid accidentally creating duplicate Drive files.
+                candidates.sort(key=lambda item: (item[0], item[1]))
+                created = None
+                drive = None
+                chosen_slot = None
+                snapshot = None
+                last_rejection = None
+
+                for _, candidate_slot, candidate_snapshot in candidates:
+                    try:
+                        credentials = get_google_credentials(candidate_slot)
+                        candidate_drive = build(
+                            "drive", "v3", credentials=credentials, cache_discovery=False
+                        )
+                        file.file.seek(0)
+                        media = MediaIoBaseUpload(
+                            file.file,
+                            mimetype=mime_type,
+                            chunksize=8 * 1024 * 1024,
+                            resumable=True,
+                        )
+                        candidate_created = candidate_drive.files().create(
+                            body={"name": safe_name},
+                            media_body=media,
+                            fields="id,name,mimeType,size,createdTime",
+                        ).execute()
+                        if not candidate_created.get("id"):
+                            raise RuntimeError("Google Drive did not return a file ID")
+                        created = candidate_created
+                        drive = candidate_drive
+                        chosen_slot = candidate_slot
+                        snapshot = candidate_snapshot
+                        break
+                    except Exception as exc:
+                        status = getattr(getattr(exc, "resp", None), "status", None)
+                        if status in (401, 403, 404, 429):
+                            last_rejection = type(exc).__name__
+                            continue
+                        raise
+
+                if created is None:
+                    detail = f": {last_rejection}" if last_rejection else ""
+                    raise HTTPException(
+                        503,
+                        "All eligible Google Drive accounts rejected the upload" + detail,
+                    )
+
+                drive_file_id = created["id"]
                 try:
                     cur.execute("""
                         INSERT INTO drive_files(drive_file_id, slot, file_name, mime_type, size_bytes)
